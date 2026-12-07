@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Box-to-Box Dock Sim</title>
+<style>
+  :root {
+    --recv: #4e7a1e; --store: #8a6d1f; --ship: #3f5873;
+    --accent: #b05a2a; --ink: #222; --muted: #777;
+    --edge: #44515c; --paper: #fbfaf7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px 14px 30px;
+    font-family: "Helvetica Neue", Arial, sans-serif;
+    color: var(--ink); background: var(--paper);
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  h1 { font-size: 19px; margin: 0 0 2px; font-weight: 700; }
+  h1 .flow { font-weight: 400; color: var(--muted); font-size: 15px; margin-left: 8px; }
+  #stats {
+    font-family: "SF Mono", Menlo, Consolas, monospace;
+    font-size: 11.5px; color: #333; margin: 6px 0 10px; white-space: pre-wrap;
+  }
+  canvas { display: block; width: 100%; background: #fff; border: 1px solid #e3e0d8; border-radius: 6px; }
+  #proc { margin-bottom: 10px; }
+  #strips { margin-bottom: 14px; }
+  .sliders { display: grid; grid-template-columns: 170px 1fr 64px; gap: 6px 10px; align-items: center; max-width: 760px; }
+  .sliders label { font-size: 12.5px; color: #333; text-align: right; }
+  .sliders output { font-family: Menlo, Consolas, monospace; font-size: 12px; color: #333; }
+  input[type=range] { width: 100%; accent-color: #777; height: 22px; }
+  input[type=range].time { accent-color: var(--accent); }
+  .foot { margin-top: 14px; font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Box-to-Box Dock Sim <span class="flow">Receive &rarr; Store &rarr; Ship &nbsp;(one synthetic day)</span></h1>
+  <div id="stats"></div>
+  <canvas id="proc" width="1960" height="560"></canvas>
+  <canvas id="strips" width="1960" height="520"></canvas>
+  <div class="sliders">
+    <label for="s_time">Hour of day</label>
+    <input class="time" type="range" id="s_time" min="0" max="24" step="0.1" value="12">
+    <output id="o_time"></output>
+    <label for="s_arr">Arrivals (trucks/hr)</label>
+    <input type="range" id="s_arr" min="0.5" max="8" step="0.1" value="3">
+    <output id="o_arr"></output>
+    <label for="s_dwell">Storage dwell (hrs)</label>
+    <input type="range" id="s_dwell" min="1" max="48" step="1" value="12">
+    <output id="o_dwell"></output>
+    <label for="s_ship">Pack &amp; leave (min)</label>
+    <input type="range" id="s_ship" min="10" max="120" step="1" value="40">
+    <output id="o_ship"></output>
+  </div>
+  <div class="foot">
+    Toy discrete-event simulation. 4 inbound docks, 3 outbound doors, ~45 min mean unload, fixed seed:
+    moving a slider replays the same day under different physics. Everything is synthetic; no company data anywhere.
+  </div>
+</div>
+
+<script>
+/* ---------------- engine: faithful port of box_to_box_sim.py ---------------- */
+const N_DOCKS = 4, N_SHIP = 3, UNLOAD_MEAN_MIN = 45.0, HORIZON_HRS = 24.0, SEED = 42, GRID_MIN = 5.0;
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function expSample(rng, mean) { let u = rng(); if (u <= 1e-12) u = 1e-12; return -mean * Math.log(u); }
+
+class Heap {
+  constructor() { this.a = []; }
+  push(x) {
+    const a = this.a; a.push(x);
+    let i = a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (a[p][0] < a[i][0] || (a[p][0] === a[i][0] && a[p][1] < a[i][1])) break;
+      [a[p], a[i]] = [a[i], a[p]]; i = p;
+    }
+  }
+  pop() {
+    const a = this.a, top = a[0], last = a.pop();
+    if (a.length) {
+      a[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1;
+        let m = i;
+        if (l < a.length && (a[l][0] < a[m][0] || (a[l][0] === a[m][0] && a[l][1] < a[m][1]))) m = l;
+        if (r < a.length && (a[r][0] < a[m][0] || (a[r][0] === a[m][0] && a[r][1] < a[m][1]))) m = r;
+        if (m === i) break;
+        [a[m], a[i]] = [a[i], a[m]]; i = m;
+      }
+    }
+    return top;
+  }
+  get size() { return this.a.length; }
+}
+
+const ARRIVE = 0, UNLOAD_DONE = 1, DWELL_DONE = 2, SHIP_DONE = 3;
+
+function simulate(arrivalPerHr, dwellHrs, shipMin, seed = SEED) {
+  const rng = mulberry32(seed);
+  const horizon = HORIZON_HRS * 60.0;
+  const meanIa = 60.0 / Math.max(arrivalPerHr, 1e-6);
+  const events = new Heap();
+  let order = 0;
+  const push = (t, kind, payload) => events.push([t, order++, kind, payload]);
+
+  let t = expSample(rng, meanIa);
+  while (t < horizon) { push(t, ARRIVE, null); t += expSample(rng, meanIa); }
+
+  const entities = [];
+  const yardQ = []; let docksFree = N_DOCKS;
+  const shipQ = []; let shipFree = N_SHIP;
+  let inStorage = 0;
+  const waitIn = [], waitOut = [];
+  let nArrived = 0, nShipped = 0;
+
+  const nGrid = Math.floor(horizon / GRID_MIN) + 1;
+  const tsYard = new Float64Array(nGrid), tsStore = new Float64Array(nGrid), tsOut = new Float64Array(nGrid);
+  let lastT = 0.0;
+
+  function record(upto) {
+    const i0 = Math.floor(lastT / GRID_MIN);
+    const i1 = Math.min(Math.floor(upto / GRID_MIN), nGrid - 1);
+    if (i1 >= i0) {
+      const y = yardQ.length + (N_DOCKS - docksFree);
+      const o = shipQ.length + (N_SHIP - shipFree);
+      for (let i = i0; i <= i1; i++) { tsYard[i] = y; tsStore[i] = inStorage; tsOut[i] = o; }
+    }
+    lastT = upto;
+  }
+  function startUnload(now) {
+    const idx = yardQ.shift(); docksFree -= 1;
+    const e = entities[idx];
+    e.unloadStart = now; waitIn.push(now - e.arrive);
+    e.unloadEnd = now + expSample(rng, UNLOAD_MEAN_MIN);
+    push(e.unloadEnd, UNLOAD_DONE, idx);
+  }
+  function startShip(now) {
+    const idx = shipQ.shift(); shipFree -= 1;
+    const e = entities[idx];
+    e.shipStart = now; waitOut.push(now - e.dwellEnd);
+    e.shipEnd = now + expSample(rng, shipMin);
+    push(e.shipEnd, SHIP_DONE, idx);
+  }
+
+  while (events.size) {
+    const [now, , kind, payload] = events.pop();
+    if (now > horizon) break;
+    record(now);
+    if (kind === ARRIVE) {
+      nArrived += 1;
+      const idx = entities.length;
+      entities.push({ arrive: now, unloadStart: Infinity, unloadEnd: Infinity,
+                      dwellEnd: Infinity, shipStart: Infinity, shipEnd: Infinity });
+      yardQ.push(idx);
+      if (docksFree) startUnload(now);
+    } else if (kind === UNLOAD_DONE) {
+      docksFree += 1; inStorage += 1;
+      const e = entities[payload];
+      e.dwellEnd = e.unloadEnd + expSample(rng, dwellHrs * 60.0);
+      push(e.dwellEnd, DWELL_DONE, payload);
+      if (yardQ.length && docksFree) startUnload(now);
+    } else if (kind === DWELL_DONE) {
+      inStorage -= 1; shipQ.push(payload);
+      if (shipFree) startShip(now);
+    } else if (kind === SHIP_DONE) {
+      shipFree += 1; nShipped += 1;
+      if (shipQ.length && shipFree) startShip(now);
+    }
+  }
+  record(horizon);
+
+  const mean = (a) => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
+  const p95v = (a) => {
+    if (!a.length) return 0;
+    const s = [...a].sort((x, y) => x - y);
+    const r = 0.95 * (s.length - 1), lo = Math.floor(r), hi = Math.ceil(r);
+    return s[lo] + (s[hi] - s[lo]) * (r - lo);
+  };
+  let peakStore = 0;
+  for (let i = 0; i < nGrid; i++) if (tsStore[i] > peakStore) peakStore = tsStore[i];
+  const hours = new Float64Array(nGrid);
+  for (let i = 0; i < nGrid; i++) hours[i] = i * GRID_MIN / 60.0;
+
+  return { hours, tsYard, tsStore, tsOut, entities,
+    stats: { arrived: nArrived, shipped: nShipped, meanWaitIn: mean(waitIn),
+             p95WaitIn: p95v(waitIn), meanWaitOut: mean(waitOut), peakStore } };
+}
+
+function snapshot(entities, tMin) {
+  const s = { yard: 0, docks: 0, storage: 0, staging: 0, outdoors: 0, shipped: 0 };
+  for (const e of entities) {
+    if (e.arrive > tMin) continue;
+    if (tMin < e.unloadStart) s.yard++;
+    else if (tMin < e.unloadEnd) s.docks++;
+    else if (tMin < e.dwellEnd) s.storage++;
+    else if (tMin < e.shipStart) s.staging++;
+    else if (tMin < e.shipEnd) s.outdoors++;
+    else s.shipped++;
+  }
+  return s;
+}
+
+/* ---------------- view ---------------- */
+const C = { recv: "#4e7a1e", store: "#8a6d1f", ship: "#3f5873", edge: "#44515c", accent: "#b05a2a" };
+const procCv = document.getElementById("proc");
+const stripCv = document.getElementById("strips");
+const statEl = document.getElementById("stats");
+const S = {
+  time: document.getElementById("s_time"), arr: document.getElementById("s_arr"),
+  dwell: document.getElementById("s_dwell"), ship: document.getElementById("s_ship"),
+};
+const O = {
+  time: document.getElementById("o_time"), arr: document.getElementById("o_arr"),
+  dwell: document.getElementById("o_dwell"), ship: document.getElementById("o_ship"),
+};
+
+let run = null;
+
+function fmtHour(h) {
+  const hh = Math.floor(h), mm = Math.round((h - hh) * 60);
+  return String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0");
+}
+
+function drawDots(ctx, x, y, w, h, n, color, cap) {
+  // dot grid inside a region; cap display, note overflow
+  const shown = Math.min(n, cap);
+  if (shown <= 0) return 0;
+  const cols = Math.max(1, Math.floor(w / 16));
+  const r = 5;
+  for (let i = 0; i < shown; i++) {
+    const cx = x + 10 + (i % cols) * 16;
+    const cy = y + 12 + Math.floor(i / cols) * 15;
+    if (cy > y + h - 8) { return n - i; }
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+  return n - shown;
+}
+
+function block(ctx, x, y, w, h, title, color) {
+  ctx.fillStyle = "#fff";
+  ctx.strokeStyle = color; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 7); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = color; ctx.font = "bold 15px Arial";
+  ctx.fillText(title, x + 8, y - 8);
+}
+
+function arrow(ctx, x1, y, x2) {
+  ctx.strokeStyle = C.edge; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x1, y); ctx.lineTo(x2 - 8, y); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x2, y); ctx.lineTo(x2 - 10, y - 5); ctx.lineTo(x2 - 10, y + 5); ctx.closePath();
+  ctx.fillStyle = C.edge; ctx.fill();
+}
+
+function drawProc() {
+  const ctx = procCv.getContext("2d");
+  const W = procCv.width, H = procCv.height;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.scale(2, 2);  // canvas is 2x for sharpness; layout in 980x280 space
+  const w = W / 2, h = H / 2;
+
+  const tMin = parseFloat(S.time.value) * 60;
+  const snap = snapshot(run.entities, tMin);
+
+  const top = 50, bh = 170;
+  const yMid = top + bh / 2;
+
+  // arrivals label
+  ctx.fillStyle = C.edge; ctx.font = "13px Arial";
+  ctx.fillText("arrivals", 8, yMid - 10);
+  arrow(ctx, 8, yMid, 68);
+
+  // YARD
+  block(ctx, 70, top, 150, bh, "YARD  (" + snap.yard + " waiting)", C.recv);
+  let ov = drawDots(ctx, 70, top, 150, bh, snap.yard, C.recv, 40);
+  if (ov > 0) { ctx.fillStyle = C.recv; ctx.font = "bold 12px Arial"; ctx.fillText("+" + ov + " more", 78, top + bh - 10); }
+  arrow(ctx, 220, yMid, 252);
+
+  // DOCKS: slots
+  block(ctx, 254, top, 110, bh, "DOCKS", C.recv);
+  for (let i = 0; i < N_DOCKS; i++) {
+    const sy = top + 14 + i * 38;
+    const busy = i < snap.docks;
+    ctx.fillStyle = busy ? "#79c141" : "#eeeeea";
+    ctx.strokeStyle = "#999";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.roundRect(266, sy, 86, 26, 4); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = busy ? "#1d3a06" : "#aaa";
+    ctx.font = "11px Arial";
+    ctx.fillText(busy ? "unloading" : "idle", 288, sy + 17);
+  }
+  arrow(ctx, 364, yMid, 396);
+
+  // STORAGE
+  block(ctx, 398, top, 200, bh, "STORAGE  (" + snap.storage + ")", C.store);
+  ov = drawDots(ctx, 398, top, 200, bh, snap.storage, C.store, 60);
+  if (ov > 0) { ctx.fillStyle = C.store; ctx.font = "bold 12px Arial"; ctx.fillText("+" + ov + " more", 406, top + bh - 10); }
+  arrow(ctx, 598, yMid, 630);
+
+  // STAGING
+  block(ctx, 632, top, 130, bh, "STAGING  (" + snap.staging + ")", C.ship);
+  ov = drawDots(ctx, 632, top, 130, bh, snap.staging, C.ship, 30);
+  if (ov > 0) { ctx.fillStyle = C.ship; ctx.font = "bold 12px Arial"; ctx.fillText("+" + ov + " more", 640, top + bh - 10); }
+  arrow(ctx, 762, yMid, 794);
+
+  // OUT DOORS: slots
+  block(ctx, 796, top, 110, bh, "OUT DOORS", C.ship);
+  for (let i = 0; i < N_SHIP; i++) {
+    const sy = top + 24 + i * 46;
+    const busy = i < snap.outdoors;
+    ctx.fillStyle = busy ? "#6fa8dc" : "#eeeeea";
+    ctx.strokeStyle = "#999"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.roundRect(808, sy, 86, 28, 4); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = busy ? "#102a43" : "#aaa";
+    ctx.font = "11px Arial";
+    ctx.fillText(busy ? "loading" : "idle", 830, sy + 18);
+  }
+  arrow(ctx, 906, yMid, 938);
+  ctx.fillStyle = C.edge; ctx.font = "13px Arial";
+  ctx.fillText("shipped " + snap.shipped, 908, yMid - 12);
+
+  // scrub caption
+  ctx.fillStyle = C.accent; ctx.font = "bold 13px Arial";
+  ctx.fillText("state of the floor at " + fmtHour(parseFloat(S.time.value)), 70, h - 14);
+}
+
+function drawStrip(ctx, x, y, w, h, hours, series, color, title, tHr, yMax) {
+  ctx.strokeStyle = "#e7e4dc"; ctx.lineWidth = 1;
+  ctx.strokeRect(x, y, w, h);
+  // grid lines every 6h
+  ctx.font = "10px Arial";
+  for (let gh = 0; gh <= 24; gh += 6) {
+    const gx = x + (gh / 24) * w;
+    ctx.strokeStyle = "#f0ede6";
+    ctx.beginPath(); ctx.moveTo(gx, y); ctx.lineTo(gx, y + h); ctx.stroke();
+  }
+  // filled curve
+  ctx.beginPath();
+  ctx.moveTo(x, y + h);
+  for (let i = 0; i < hours.length; i++) {
+    const px = x + (hours[i] / 24) * w;
+    const py = y + h - (series[i] / yMax) * (h - 14);
+    ctx.lineTo(px, py);
+  }
+  ctx.lineTo(x + w, y + h);
+  ctx.closePath();
+  ctx.fillStyle = color + "26"; ctx.fill();
+  ctx.beginPath();
+  for (let i = 0; i < hours.length; i++) {
+    const px = x + (hours[i] / 24) * w;
+    const py = y + h - (series[i] / yMax) * (h - 14);
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.strokeStyle = color; ctx.lineWidth = 1.7; ctx.stroke();
+  // cursor
+  const cx = x + (tHr / 24) * w;
+  ctx.strokeStyle = C.accent; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(cx, y); ctx.lineTo(cx, y + h); ctx.stroke();
+  // title
+  ctx.fillStyle = color; ctx.font = "bold 12px Arial";
+  ctx.fillText(title, x + 6, y - 6);
+}
+
+function drawStrips() {
+  const ctx = stripCv.getContext("2d");
+  const W = stripCv.width, H = stripCv.height;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.scale(2, 2);
+  const w = W / 2;
+  const tHr = parseFloat(S.time.value);
+  const x = 50, sw = w - 70, sh = 56, gap = 26;
+  const mx = (a) => { let m = 1; for (const v of a) if (v > m) m = v; return m; };
+  drawStrip(ctx, x, 28, sw, sh, run.hours, run.tsYard, C.recv, "RECEIVE   yard + docks", tHr, mx(run.tsYard));
+  drawStrip(ctx, x, 28 + (sh + gap), sw, sh, run.hours, run.tsStore, C.store, "STORE   in warehouse", tHr, mx(run.tsStore));
+  drawStrip(ctx, x, 28 + 2 * (sh + gap), sw, sh, run.hours, run.tsOut, C.ship, "SHIP   staged + out doors", tHr, mx(run.tsOut));
+  // x labels
+  ctx.fillStyle = "#777"; ctx.font = "10px Arial";
+  for (let gh = 0; gh <= 24; gh += 6) {
+    const gx = x + (gh / 24) * sw;
+    ctx.fillText(String(gh), gx - 3, 28 + 2 * (sh + gap) + sh + 14);
+  }
+  ctx.fillText("hour of day", x + sw / 2 - 24, 28 + 2 * (sh + gap) + sh + 28);
+}
+
+function updateStats() {
+  const s = run.stats;
+  statEl.textContent =
+    "trucks in " + String(s.arrived).padStart(3) +
+    "   shipped " + String(s.shipped).padStart(3) +
+    "   dock wait mean " + s.meanWaitIn.toFixed(0) + " min  p95 " + s.p95WaitIn.toFixed(0) + " min" +
+    "   outbound wait mean " + s.meanWaitOut.toFixed(0) + " min" +
+    "   peak in storage " + s.peakStore.toFixed(0);
+}
+
+function updateOutputs() {
+  O.time.value = fmtHour(parseFloat(S.time.value));
+  O.arr.value = parseFloat(S.arr.value).toFixed(1);
+  O.dwell.value = parseFloat(S.dwell.value).toFixed(0) + " h";
+  O.ship.value = parseFloat(S.ship.value).toFixed(0) + " m";
+}
+
+function rerun() {
+  run = simulate(parseFloat(S.arr.value), parseFloat(S.dwell.value), parseFloat(S.ship.value));
+  updateStats();
+  redraw();
+}
+function redraw() { updateOutputs(); drawProc(); drawStrips(); }
+
+S.time.addEventListener("input", redraw);
+S.arr.addEventListener("input", rerun);
+S.dwell.addEventListener("input", rerun);
+S.ship.addEventListener("input", rerun);
+
+rerun();
+</script>
+</body>
+</html>
